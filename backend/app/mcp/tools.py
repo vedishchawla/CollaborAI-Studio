@@ -18,6 +18,8 @@ import math
 import operator
 import random
 import re
+import ssl
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -37,46 +39,111 @@ _WEB_SEARCH_SOURCES: Dict[str, str] = {}
 
 
 def _simulated_web_results(query: str, count: int) -> List[Dict[str, Any]]:
-    """Deterministic fallback generator used when offline or topping up results."""
+    """Deterministic fallback returning real clickable search URLs when APIs are unreachable."""
     seed = int(hashlib.md5(query.encode()).hexdigest()[:8], 16)
     rng = random.Random(seed)
+    encoded_q = urllib.parse.quote_plus(query.strip() or "research")
 
-    domains = [
-        "reuters.com", "bloomberg.com", "nature.com", "arxiv.org",
-        "who.int", "sec.gov", "ieee.org", "mckinsey.com",
-        "gartner.com", "statista.com", "nih.gov", "europa.eu",
-        "wikipedia.org", "scholar.google.com", "techcrunch.com",
+    sources = [
+        ("Wikipedia Search", f"https://en.wikipedia.org/w/index.php?search={encoded_q}"),
+        ("DuckDuckGo Search", f"https://duckduckgo.com/?q={encoded_q}"),
+        ("Google Scholar Search", f"https://scholar.google.com/scholar?q={encoded_q}"),
+        ("arXiv Research Search", f"https://arxiv.org/search/?query={encoded_q}&searchtype=all"),
+        ("Reuters Site Search", f"https://www.reuters.com/site-search/?query={encoded_q}"),
+        ("IEEE Xplore Search", f"https://ieeexplore.ieee.org/search/searchresult.jsp?queryText={encoded_q}"),
+        ("NIH PubMed Search", f"https://pubmed.ncbi.nlm.nih.gov/?term={encoded_q}"),
+        ("SEC EDGAR Search", f"https://www.sec.gov/edgar/search/#/q={encoded_q}"),
+        ("Nature Journal Search", f"https://www.nature.com/search?q={encoded_q}"),
+        ("Gartner Insights Search", f"https://www.gartner.com/en/search?keywords={encoded_q}"),
     ]
     templates = [
-        "Recent analysis indicates that {q} shows significant implications for stakeholders.",
-        "A comprehensive 2024 study evaluates factors associated with {q}.",
-        "Industry experts project substantial developments in {q} over the next 3-5 years.",
-        "Technical feasibility assessment for {q} identifies key dependencies.",
-        "Landscape analysis reveals emerging trends related to {q}.",
-        "Policy and governance frameworks around {q} are evolving rapidly.",
-        "Cost-benefit analysis suggests that {q} requires careful phased implementation.",
-        "Operational benchmarking for {q} highlights measurable trade-offs.",
-        "Regulatory compliance reviews for {q} emphasize transparent governance.",
-        "Market adoption metrics around {q} point to phased rollout strategies.",
+        "Search {site} articles and analysis covering {q}.",
+        "Explore external references and studies on {site} for {q}.",
+        "Review published findings and policy discussions on {site} related to {q}.",
+        "Investigate technical assessments and benchmarks on {site} for {q}.",
+        "Browse domain reports and executive briefs on {site} regarding {q}.",
     ]
 
     results: List[Dict[str, Any]] = []
-    for i in range(min(count, len(templates))):
+    for i in range(min(count, len(sources))):
+        site_name, search_url = sources[i]
         results.append({
-            "title": f"Analysis: {query[:60]} – Report {rng.randint(2023, 2025)}",
-            "url": f"https://{rng.choice(domains)}/articles/{hashlib.md5((query + str(i)).encode()).hexdigest()[:10]}",
-            "snippet": rng.choice(templates).format(q=query.lower()),
-            "relevance_score": round(rng.uniform(0.7, 0.98), 2),
+            "title": f"{site_name}: {query[:60]}",
+            "url": search_url,
+            "snippet": templates[i % len(templates)].format(site=site_name, q=query.lower()),
+            "relevance_score": round(max(0.7, 0.94 - i * 0.03 + rng.uniform(-0.02, 0.02)), 2),
         })
     return results
 
 
+def _open_url(req: urllib.request.Request, timeout: float):
+    """Open URL with default SSL verification, falling back for macOS Python cert chains."""
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except (ssl.SSLError, urllib.error.URLError) as err:
+        reason = getattr(err, "reason", err)
+        if isinstance(err, ssl.SSLError) or "SSL" in str(reason).upper() or "CERTIFICATE" in str(reason).upper():
+            ctx = ssl._create_unverified_context()
+            return urllib.request.urlopen(req, timeout=timeout, context=ctx)
+        raise
+
+
+_STOP_WORDS = {
+    "vs", "should", "we", "the", "a", "an", "in", "on", "for", "with",
+    "within", "under", "and", "or", "to", "of", "hard", "hrs", "hr",
+    "per", "next", "is", "are", "be", "can", "our", "all", "into", "from",
+}
+
+
+def _build_candidate_queries(query: str) -> List[str]:
+    """Generate progressive simplified search queries from long compound agent queries."""
+    stripped = re.sub(r"\([^)]*\)", " ", query)
+    raw_tokens = re.findall(r"[A-Za-z0-9]+", stripped)
+    tokens = [
+        t for t in raw_tokens
+        if t.lower() not in _STOP_WORDS and not t.isdigit()
+    ]
+    if not tokens:
+        cleaned = re.sub(r"\s+", " ", query).strip()
+        return [cleaned] if cleaned else []
+
+    candidates: List[str] = []
+    seen: set[str] = set()
+
+    def _add_candidate(q: str) -> None:
+        key = q.strip().lower()
+        if key and key not in seen:
+            seen.add(key)
+            candidates.append(q.strip())
+
+    # 1. Clean full query if concise (<= 4 meaningful tokens)
+    if len(tokens) <= 4:
+        _add_candidate(" ".join(tokens))
+
+    # 2. First 3 and last 3 meaningful tokens
+    if len(tokens) >= 3:
+        _add_candidate(" ".join(tokens[:3]))
+    if len(tokens) > 3:
+        _add_candidate(" ".join(tokens[-3:]))
+
+    # 3. Sliding 2-word pairs
+    for i in range(len(tokens) - 1):
+        _add_candidate(f"{tokens[i]} {tokens[i + 1]}")
+
+    # 4. Individual high-value keywords
+    for tok in tokens:
+        if len(tok) >= 4 or tok.isupper():
+            _add_candidate(tok)
+
+    return candidates
+
+
 def _fetch_live_web_results(query: str, max_results: int) -> List[Dict[str, Any]]:
-    """Fetch live search results from DuckDuckGo Instant Answer and Wikipedia REST APIs."""
-    if not query.strip():
+    """Fetch live search results across candidate queries from DuckDuckGo and Wikipedia."""
+    candidates = _build_candidate_queries(query)
+    if not candidates:
         return []
 
-    encoded_query = urllib.parse.quote(query.strip())
     headers = {"User-Agent": "CollaborAI-MCP/1.0 (https://github.com/vedishchawla/multi-agent-colab)"}
     collected: List[Dict[str, Any]] = []
     seen_urls: set[str] = set()
@@ -93,69 +160,82 @@ def _fetch_live_web_results(query: str, max_results: int) -> List[Dict[str, Any]
             "relevance_score": round(score, 2),
         })
 
-    # 1. DuckDuckGo Instant Answer API
-    try:
-        ddg_url = (
-            f"https://api.duckduckgo.com/?q={encoded_query}"
-            "&format=json&no_html=1&skip_disambig=1"
-        )
-        req = urllib.request.Request(ddg_url, headers=headers)
-        with urllib.request.urlopen(req, timeout=2.0) as resp:
-            ddg_data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+    for cand in candidates:
+        if len(collected) >= max_results:
+            break
 
-        abstract_text = ddg_data.get("AbstractText") or ""
-        abstract_url = ddg_data.get("AbstractURL") or ""
-        heading = ddg_data.get("Heading") or query[:60]
-        if abstract_text and abstract_url:
-            _add_result(heading, abstract_url, abstract_text[:300], 0.98)
+        encoded_query = urllib.parse.quote(cand)
+        any_network_response = False
 
-        for idx, topic in enumerate(ddg_data.get("RelatedTopics", [])):
-            if len(collected) >= max_results:
-                break
-            if isinstance(topic, dict) and topic.get("Text") and topic.get("FirstURL"):
-                text = str(topic["Text"])
-                title = text.split(" - ")[0][:80]
-                _add_result(title, str(topic["FirstURL"]), text[:280], max(0.75, 0.94 - idx * 0.03))
-            elif isinstance(topic, dict) and isinstance(topic.get("Topics"), list):
-                for sub_idx, sub in enumerate(topic["Topics"]):
-                    if isinstance(sub, dict) and sub.get("Text") and sub.get("FirstURL"):
-                        text = str(sub["Text"])
-                        title = text.split(" - ")[0][:80]
-                        _add_result(title, str(sub["FirstURL"]), text[:280], max(0.72, 0.90 - sub_idx * 0.03))
-    except Exception as e:
-        logger.debug("DuckDuckGo live search unavailable: %s", e)
-
-    # 2. Wikipedia Search API
-    if len(collected) < max_results:
+        # 1. DuckDuckGo Instant Answer API
         try:
-            wiki_url = (
-                "https://en.wikipedia.org/w/api.php?action=query&list=search"
-                f"&srsearch={encoded_query}&srlimit={max_results}&utf8=1&format=json"
+            ddg_url = (
+                f"https://api.duckduckgo.com/?q={encoded_query}"
+                "&format=json&no_html=1&skip_disambig=1"
             )
-            req = urllib.request.Request(wiki_url, headers=headers)
-            with urllib.request.urlopen(req, timeout=2.5) as resp:
-                wiki_data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            req = urllib.request.Request(ddg_url, headers=headers)
+            with _open_url(req, timeout=2.0) as resp:
+                ddg_data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            any_network_response = True
 
-            search_items = wiki_data.get("query", {}).get("search", [])
-            for idx, item in enumerate(search_items):
+            abstract_text = ddg_data.get("AbstractText") or ""
+            abstract_url = ddg_data.get("AbstractURL") or ""
+            heading = ddg_data.get("Heading") or cand[:60]
+            if abstract_text and abstract_url:
+                _add_result(heading, abstract_url, abstract_text[:300], 0.98)
+
+            for idx, topic in enumerate(ddg_data.get("RelatedTopics", [])):
                 if len(collected) >= max_results:
                     break
-                title = str(item.get("title", ""))
-                raw_snippet = str(item.get("snippet", ""))
-                clean_snippet = html.unescape(re.sub(r"<[^>]+>", "", raw_snippet))
-                article_url = f"https://en.wikipedia.org/wiki/{urllib.parse.quote(title.replace(' ', '_'))}"
-                score = max(0.75, 0.96 - idx * 0.03)
-                _add_result(title, article_url, clean_snippet, score)
+                if isinstance(topic, dict) and topic.get("Text") and topic.get("FirstURL"):
+                    text = str(topic["Text"])
+                    title = text.split(" - ")[0][:80]
+                    _add_result(title, str(topic["FirstURL"]), text[:280], max(0.75, 0.94 - idx * 0.03))
+                elif isinstance(topic, dict) and isinstance(topic.get("Topics"), list):
+                    for sub_idx, sub in enumerate(topic["Topics"]):
+                        if isinstance(sub, dict) and sub.get("Text") and sub.get("FirstURL"):
+                            text = str(sub["Text"])
+                            title = text.split(" - ")[0][:80]
+                            _add_result(title, str(sub["FirstURL"]), text[:280], max(0.72, 0.90 - sub_idx * 0.03))
         except Exception as e:
-            logger.debug("Wikipedia live search unavailable: %s", e)
+            logger.debug("DuckDuckGo live search unavailable for '%s': %s", cand, e)
+
+        # 2. Wikipedia Search API
+        if len(collected) < max_results:
+            try:
+                wiki_url = (
+                    "https://en.wikipedia.org/w/api.php?action=query&list=search"
+                    f"&srsearch={encoded_query}&srlimit={max_results}&utf8=1&format=json"
+                )
+                req = urllib.request.Request(wiki_url, headers=headers)
+                with _open_url(req, timeout=2.5) as resp:
+                    wiki_data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                any_network_response = True
+
+                search_items = wiki_data.get("query", {}).get("search", [])
+                for idx, item in enumerate(search_items):
+                    if len(collected) >= max_results:
+                        break
+                    title = str(item.get("title", ""))
+                    raw_snippet = str(item.get("snippet", ""))
+                    clean_snippet = html.unescape(re.sub(r"<[^>]+>", "", raw_snippet))
+                    article_url = f"https://en.wikipedia.org/wiki/{urllib.parse.quote(title.replace(' ', '_'))}"
+                    score = max(0.75, 0.96 - idx * 0.03)
+                    _add_result(title, article_url, clean_snippet, score)
+            except Exception as e:
+                logger.debug("Wikipedia live search unavailable for '%s': %s", cand, e)
+
+        # Avoid hammering timeouts across all candidates when completely offline
+        if not any_network_response:
+            break
 
     return collected[:max_results]
 
 
 async def web_search_handler(args: Dict[str, Any]) -> Any:
-    """Perform a live web search via Wikipedia & DuckDuckGo with deterministic offline fallback.
+    """Perform a live web search via Wikipedia & DuckDuckGo with real-link offline fallback.
 
-    Caches results by normalized (query, max_results) so identical queries remain deterministic.
+    Live results are never mixed with simulated URLs. Identical queries are cached.
     """
     query = str(args.get("query", ""))
     max_results = max(1, min(int(args.get("max_results", 5)), 10))
@@ -167,24 +247,15 @@ async def web_search_handler(args: Dict[str, Any]) -> Any:
             "query": query,
             "results_count": len(cached),
             "results": cached,
-            "source": _WEB_SEARCH_SOURCES.get(cache_key, "MCP Web Search (cached)"),
+            "source": _WEB_SEARCH_SOURCES.get(cache_key, "MCP Live Web Search (Wikipedia & DuckDuckGo)"),
         }
 
     live_results = await asyncio.to_thread(_fetch_live_web_results, query, max_results)
     if live_results:
         source_label = "MCP Live Web Search (Wikipedia & DuckDuckGo)"
         results = list(live_results)
-        if len(results) < max_results:
-            fallback_items = _simulated_web_results(query, max_results)
-            seen = {r["url"] for r in results}
-            for item in fallback_items:
-                if len(results) >= max_results:
-                    break
-                if item["url"] not in seen:
-                    results.append(item)
-                    seen.add(item["url"])
     else:
-        source_label = "MCP Web Search (simulated fallback)"
+        source_label = "MCP Web Search (fallback search links)"
         results = _simulated_web_results(query, max_results)
 
     _WEB_SEARCH_CACHE[cache_key] = results

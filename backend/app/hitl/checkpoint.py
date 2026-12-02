@@ -197,8 +197,8 @@ class HITLCheckpointManager:
         return {
             "total": len(chks),
             "pending": sum(1 for c in chks if c.status == "pending"),
-            "approved": sum(1 for c in chks if c.status == "approved"),
-            "rejected": sum(1 for c in chks if c.status == "rejected"),
-            "modified": sum(1 for c in chks if c.status == "modified"),
-            "skipped": sum(1 for c in chks if c.status == "skipped"),
+            "approved": sum(1 for c in chks if c.status in ("approve", "approved")),
+            "rejected": sum(1 for c in chks if c.status in ("reject", "rejected")),
+            "modified": sum(1 for c in chks if c.status in ("modify", "modified")),
+            "skipped": sum(1 for c in chks if c.status in ("skip", "skipped")),
         }

@@ -158,12 +158,26 @@ class TestBuiltinTools:
         from app.mcp import tools as mcp_tools
 
         def fake_live(query: str, max_results: int):
-            return [{
-                "title": "Live Result",
-                "url": "https://en.wikipedia.org/wiki/Test",
-                "snippet": "Real snippet from Wikipedia",
-                "relevance_score": 0.96,
-            }]
+            return [
+                {
+                    "title": "Live Result 1",
+                    "url": "https://en.wikipedia.org/wiki/Test_1",
+                    "snippet": "Real snippet from Wikipedia",
+                    "relevance_score": 0.96,
+                },
+                {
+                    "title": "Live Result 2",
+                    "url": "https://en.wikipedia.org/wiki/Test_2",
+                    "snippet": "Second live result",
+                    "relevance_score": 0.92,
+                },
+                {
+                    "title": "Live Result 3",
+                    "url": "https://duckduckgo.com/?q=test",
+                    "snippet": "Third live result",
+                    "relevance_score": 0.89,
+                },
+            ]
 
         monkeypatch.setattr(mcp_tools, "_fetch_live_web_results", fake_live)
         mcp_tools._WEB_SEARCH_CACHE.clear()
@@ -172,7 +186,8 @@ class TestBuiltinTools:
         result = await web_search_handler({"query": "unique live query", "max_results": 3})
         assert result["source"] == "MCP Live Web Search (Wikipedia & DuckDuckGo)"
         assert result["results_count"] == 3
-        assert result["results"][0]["url"] == "https://en.wikipedia.org/wiki/Test"
+        assert result["results"][0]["url"] == "https://en.wikipedia.org/wiki/Test_1"
+        assert all("/articles/" not in r["url"] for r in result["results"])
 
     @pytest.mark.asyncio
     async def test_web_search_deterministic(self):
@@ -180,6 +195,28 @@ class TestBuiltinTools:
         r1 = await web_search_handler({"query": "test query"})
         r2 = await web_search_handler({"query": "test query"})
         assert r1["results"][0]["url"] == r2["results"][0]["url"]
+
+    def test_web_search_query_simplification(self):
+        from app.mcp.tools import _build_candidate_queries
+
+        raw = "Financial Economics, ROI & Unit Economics hard budget ($0) vs immediate rollout (48 hrs)"
+        candidates = _build_candidate_queries(raw)
+        assert len(candidates) >= 3
+        assert all("($0)" not in c and "(48 hrs)" not in c for c in candidates)
+        assert all(" vs " not in f" {c.lower()} " for c in candidates)
+        assert "Financial Economics ROI" in candidates
+        assert "Unit Economics" in candidates
+
+    def test_web_search_fallback_links_are_real_search_urls(self):
+        from app.mcp.tools import _simulated_web_results
+
+        results = _simulated_web_results("Mumbai EV delivery", 5)
+        assert len(results) == 5
+        urls = [r["url"] for r in results]
+        assert any("en.wikipedia.org/w/index.php?search=" in u for u in urls)
+        assert any("duckduckgo.com/?q=" in u for u in urls)
+        assert any("scholar.google.com/scholar?q=" in u for u in urls)
+        assert all("/articles/" not in u for u in urls)
 
     # ── Text Summarizer ──
     @pytest.mark.asyncio
